@@ -5,45 +5,116 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-          cache: npm
+          persist-credentials: false
 
-      - name: Verify tag matches package.json version
-        run: |
-          PKG_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
-          TAG_NAME="${GITHUB_REF_NAME}"
-          if [ "v${PKG_VERSION}" != "${TAG_NAME}" ]; then
-            echo "Tag ${TAG_NAME} does not match package.json version v${PKG_VERSION}" >&2
-            exit 1
-          fi
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests and release audit
+      - name: Dependency vulnerability check
+        run: npm audit --omit=dev --audit-level=critical
+
+      - name: Extract and sync version from tag
+        id: version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver tag: $TAG_NAME" >&2
+            exit 1
+          fi
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          RELEASE_VERSION="$VERSION" node -e '
+            const fs = require("node:fs");
+            const p = "plugin.json";
+            const data = JSON.parse(fs.readFileSync(p, "utf8"));
+            data.version = process.env.RELEASE_VERSION;
+            fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+          '
+
+      - name: Run test suite and release audit
         run: npm run check
 
-      - name: Publish package to npmjs
-        run: npm publish --provenance --access public
+      - name: Smoke-test packed tarball
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TMP_E2E=$(mktemp -d)
+          npm pack --pack-destination "$TMP_E2E/pack"
+          mkdir -p "$TMP_E2E/pkg"
+          (cd "$TMP_E2E/pkg" && npm init -y >/dev/null && npm install --omit=dev --no-audit --no-fund "$TMP_E2E"/pack/antigravity-mem0-*.tgz)
+          CLI="$TMP_E2E/pkg/node_modules/.bin/antigravity-mem0"
+          ACTUAL_VERSION=$("$CLI" --version)
+          test "$ACTUAL_VERSION" = "$RELEASE_VERSION"
+          "$CLI" --help >/dev/null
+          PLUGIN_DATA="$TMP_E2E/data" "$CLI" install \
+            --dir "$TMP_E2E/plugin" \
+            --mode server \
+            --server-url http://127.0.0.1:1 \
+            --user-id release-smoke \
+            --store-secrets env \
+            --skip-npm-install \
+            --yes
+          PLUGIN_DATA="$TMP_E2E/data" "$CLI" status --json >/dev/null
+          rm -rf "$TMP_E2E"
 
+      - name: Publish to npmjs
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if npm view "antigravity-mem0@${RELEASE_VERSION}" version >/dev/null 2>&1; then
+            echo "antigravity-mem0@${RELEASE_VERSION} is already published on npm; skipping."
+            exit 0
+          fi
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            npm config set "//registry.npmjs.org/:_authToken=${NPM_TOKEN}"
+          fi
+          npm publish --provenance --access public
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
       - name: Create GitHub Release
-        run: gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.publish.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$REPO" --title "$RELEASE_TAG" --generate-notes
+          fi

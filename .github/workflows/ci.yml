@@ -5,19 +5,29 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
@@ -28,13 +38,45 @@ jobs:
       - name: Run tests and release audit
         run: npm run check
 
+  audit-and-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Dependency vulnerability check
+        run: |
+          npm audit --omit=dev --audit-level=critical
+          npm audit --omit=dev || true
+
+      - name: Release hygiene audit
+        run: npm run audit:release
+
       - name: Packed tarball install smoke test
         run: |
           TMP_E2E=$(mktemp -d)
-          npm pack --pack-destination "$TMP_E2E"
+          npm pack --pack-destination "$TMP_E2E/pack"
+          EXPECTED_VERSION=$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')
           mkdir -p "$TMP_E2E/pkg"
-          (cd "$TMP_E2E/pkg" && npm init -y >/dev/null && npm install "$TMP_E2E"/antigravity-mem0-*.tgz)
-          PLUGIN_DATA="$TMP_E2E/data" node "$TMP_E2E/pkg/node_modules/.bin/antigravity-mem0" install \
+          (cd "$TMP_E2E/pkg" && npm init -y >/dev/null && npm install --omit=dev --no-audit --no-fund "$TMP_E2E"/pack/antigravity-mem0-*.tgz)
+          CLI="$TMP_E2E/pkg/node_modules/.bin/antigravity-mem0"
+          ACTUAL_VERSION=$("$CLI" --version)
+          test "$ACTUAL_VERSION" = "$EXPECTED_VERSION"
+          "$CLI" --help >/dev/null
+          PLUGIN_DATA="$TMP_E2E/data" "$CLI" install \
             --dir "$TMP_E2E/plugin" \
             --mode server \
             --server-url http://127.0.0.1:1 \
@@ -42,5 +84,5 @@ jobs:
             --store-secrets env \
             --skip-npm-install \
             --yes
-          PLUGIN_DATA="$TMP_E2E/data" node "$TMP_E2E/pkg/node_modules/.bin/antigravity-mem0" status --json
+          PLUGIN_DATA="$TMP_E2E/data" "$CLI" status --json >/dev/null
           rm -rf "$TMP_E2E"
