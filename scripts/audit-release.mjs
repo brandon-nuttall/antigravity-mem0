@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -133,13 +133,16 @@ const extraForbiddenRe = extraForbiddenRaw ? new RegExp(extraForbiddenRaw, "gi")
 
 for (const relPath of new Set([...repoFiles, ...packFiles])) {
 	const fullPath = path.join(ROOT, relPath);
-	if (!existsSync(fullPath)) continue;
-	const st = statSync(fullPath);
-	if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
-
 	let content;
 	try {
-		content = readFileSync(fullPath, "utf8");
+		const fd = openSync(fullPath, "r");
+		try {
+			const st = fstatSync(fd);
+			if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+			content = readFileSync(fd, "utf8");
+		} finally {
+			closeSync(fd);
+		}
 	} catch {
 		continue;
 	}

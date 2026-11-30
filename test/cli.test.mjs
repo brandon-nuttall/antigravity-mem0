@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -124,17 +124,25 @@ describe("antigravity-mem0 CLI tests", () => {
 		// Config and secrets permissions & contents
 		const configFile = path.join(dataDir, "config.json");
 		const secretsFile = path.join(dataDir, "secrets.json");
-		assert.equal(statSync(configFile).mode & 0o777, 0o600);
-		assert.equal(statSync(secretsFile).mode & 0o777, 0o600);
 
-		const savedCfgRaw = readFileSync(configFile, "utf8");
+		const readPrivateFile = (filePath) => {
+			const fd = openSync(filePath, "r");
+			try {
+				assert.equal(fstatSync(fd).mode & 0o777, 0o600);
+				return readFileSync(fd, "utf8");
+			} finally {
+				closeSync(fd);
+			}
+		};
+
+		const savedCfgRaw = readPrivateFile(configFile);
 		assert.equal(savedCfgRaw.includes("test-cli-secret"), false);
 		const savedCfg = JSON.parse(savedCfgRaw);
 		assert.equal(savedCfg.mode, "server");
 		assert.equal(savedCfg.userId, "alice");
 		assert.equal(savedCfg.serverAuthType, "bearer");
 
-		const savedSecrets = JSON.parse(readFileSync(secretsFile, "utf8"));
+		const savedSecrets = JSON.parse(readPrivateFile(secretsFile));
 		assert.equal(savedSecrets.serverApiKey, "test-cli-secret");
 
 		// 2. Status --json (redacted)
@@ -178,7 +186,7 @@ describe("antigravity-mem0 CLI tests", () => {
 		// 5. Configure updates config.json without touching pluginDir
 		const cfgRes = await runCli(["configure", "--user-id", "bob", "--recall", "false", "--yes", "--json"], env);
 		assert.equal(cfgRes.code, 0);
-		const updatedCfg = JSON.parse(readFileSync(configFile, "utf8"));
+		const updatedCfg = JSON.parse(readPrivateFile(configFile));
 		assert.equal(updatedCfg.userId, "bob");
 		assert.equal(updatedCfg.recallEnabled, false);
 

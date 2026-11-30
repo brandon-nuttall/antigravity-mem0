@@ -69,9 +69,9 @@ jobs:
       - name: Packed tarball install smoke test
         run: |
           TMP_E2E=$(mktemp -d)
+          mkdir -p "$TMP_E2E/pack" "$TMP_E2E/pkg"
           npm pack --pack-destination "$TMP_E2E/pack"
           EXPECTED_VERSION=$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')
-          mkdir -p "$TMP_E2E/pkg"
           (cd "$TMP_E2E/pkg" && npm init -y >/dev/null && npm install --omit=dev --no-audit --no-fund "$TMP_E2E"/pack/antigravity-mem0-*.tgz)
           CLI="$TMP_E2E/pkg/node_modules/.bin/antigravity-mem0"
           ACTUAL_VERSION=$("$CLI" --version)
