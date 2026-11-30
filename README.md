@@ -1,106 +1,174 @@
 # antigravity-mem0
 
-Self-hosted / OSS **Mem0** memory plugin for **Google Antigravity** (CLI, Desktop IDE, and Antigravity 2.0).
+Self-hosted / OSS **Mem0** long-term memory plugin and CLI installer for **Google Antigravity** (CLI, Desktop IDE, and Antigravity 2.0).
 
-Unlike the official Mem0 Cloud plugin (which requires a `mem0.ai` Platform API key), `antigravity-mem0` runs `mem0ai/oss` **in-process** directly against your own **Qdrant** vector database and any **OpenAI-compatible** LLM & embedding endpoint (OpenAI, LiteLLM, Ollama/vLLM OpenAI endpoints, LM Studio, etc.). That lets Antigravity share one memory store seamlessly with other local agents.
+`antigravity-mem0` connects Antigravity directly to an **already-running** local or remote Mem0 backend—it does **not** provision containers, databases, or model servers. Unlike cloud-only plugins tied to `mem0.ai`, it gives Antigravity automatic cross-session recall, asynchronous fact capture, MCP tools, and slash skills against your own infrastructure so Antigravity can share one memory pool across agents.
 
-## Features
+## Supported Backends
 
-- **Automatic Per-Turn Recall (`PreInvocation` hook)**: Queries relevant memories once per user turn (within a configurable latency budget, failing open to `{}` on slow/offline backends) and injects a `## Mem0 Memory` system message.
-- **Asynchronous Fact Capture (`Stop` hook + detached worker)**: After normal turn completion (`NO_TOOL_CALL`), parses the turn from `transcript.jsonl`, ignores previously injected `## Mem0 Memory` blocks, truncates at sentence boundaries, and extracts durable facts in the background without blocking the UI.
-- **MCP Memory Tools (`mcp_config.json`)**:
-  - `mem0_search` — Semantic + BM25 hybrid search scoped to `user_id`
-  - `mem0_remember` — Store a concise self-contained fact
-  - `mem0_delete` — Delete a single memory by ID
-- **Built-In Safety Guards**:
-  - Verifies Qdrant collection vector dimensions before engine startup so dimension mismatches fail loudly instead of corrupting writes or wiping collections.
-  - Never calls `reset()`, `deleteCol()`, or `deleteAll()`.
-  - Shared circuit breaker pauses automatic hooks for 10 minutes after 3 consecutive failures while keeping explicit MCP tools available.
+| Mode | How it connects | Best for | Native SQLite addon? |
+|---|---|---|---|
+| `oss` *(default)* | Runs `mem0ai/oss` in-process against your existing **Qdrant** + **OpenAI-compatible** LLM & embedder endpoint (OpenAI, LiteLLM, Ollama `/v1`, vLLM, LM Studio) | Sharing an existing Qdrant collection or running serverless directly against Qdrant + an OpenAI-compatible API | Yes (`better-sqlite3`, auto-checked by `install` / `doctor`) |
+| `server` | Direct `fetch()` REST client for your existing **self-hosted Mem0 HTTP server** (`POST /search`, `POST /memories`, `GET /memories`, `DELETE /memories/{id}`) | Shared team Mem0 API servers, `none` / `X-API-Key` / `Bearer` auth, and zero native-addon ABI risk | **No** (pure Node.js `fetch()`) |
 
-## Prerequisites
+## Quickstart (< 2 minutes)
 
-- **Node.js >= 20** (must match the `node` binary on Antigravity's `PATH`, because `mem0ai/oss` uses `better-sqlite3`).
-- A reachable **Qdrant** instance (e.g. `http://localhost:6333`).
-- An **OpenAI-compatible** LLM & embedding API (`MEM0_LLM_API_KEY` or `OPENAI_API_KEY`).
+### Recommended: Interactive Installer via `npx`
 
-## Installation
+```bash
+npx antigravity-mem0 install
+```
 
-1. Clone into Antigravity's global plugins directory:
-   ```bash
-   git clone https://github.com/<your-org>/antigravity-mem0 ~/.gemini/config/plugins/antigravity-mem0
-   cd ~/.gemini/config/plugins/antigravity-mem0
-   npm install --omit=dev
-   ```
-   > **Tip (`nvm` / multiple Node versions):** Run `npm install` with the same `node` executable Antigravity runs on its default `PATH` (for example `/usr/bin/npm` if Antigravity spawns `/usr/bin/node`) so `better-sqlite3` matches the runtime ABI.
+The installer walks you through choosing **Global** (`~/.gemini/config/plugins/antigravity-mem0`) or **Workspace** (`./.agents/plugins/antigravity-mem0`) scope, selecting `oss` or `server` mode, probing your Qdrant collections/dimensions or Mem0 server auth live, storing API keys safely in `$PLUGIN_DATA/secrets.json` (`0600`) or env vars, verifying Node.js ABI compatibility, and running `doctor`.
 
-2. Configure your endpoints (see **Configuration** below).
-3. Antigravity discovers global plugins automatically from `~/.gemini/config/plugins/`. Verify or toggle it in **Customizations > Plugins**.
+> Note: `npx` runs from a temporary cache, so `install` copies the runtime plugin payload into your chosen plugin directory rather than symlinking into `~/.npm/_npx`.
 
-## Configuration
+### Alternative: Global npm Install
 
-Configuration is merged in the following order (later wins):
+```bash
+npm install -g antigravity-mem0
+antigravity-mem0 install
+```
+
+### Alternative: Manual Git Clone
+
+```bash
+git clone https://github.com/brandon-nuttall/antigravity-mem0 ~/.gemini/config/plugins/antigravity-mem0
+cd ~/.gemini/config/plugins/antigravity-mem0
+npm install --omit=dev
+node ./bin/cli.mjs configure
+```
+
+After installing, Antigravity discovers plugins automatically on the next turn (or run `agy plugin enable antigravity-mem0` / toggle it under **Customizations > Plugins**). `antigravity-mem0` never edits `~/.gemini/config/config.json`.
+
+## CLI Command Reference
+
+```text
+antigravity-mem0 <command> [options]
+```
+
+| Command | Purpose |
+|---|---|
+| `install` | Install plugin files into global/workspace/custom dir, install runtime deps, write config/secrets, verify ABI, and run `doctor` |
+| `configure` | Reconfigure `$PLUGIN_DATA/config.json` and `secrets.json` without reinstalling plugin files |
+| `doctor [--json]` | Run diagnostic checks (Node >= 20, manifest integrity, config, secret sources & permissions, live backend health, `better-sqlite3` ABI, pause/breaker state) |
+| `status [--json]` | Display redacted active config, pause/circuit-breaker state, and live backend health |
+| `pause [--reason <text>]` | Pause automatic `PreInvocation` recall and `Stop` capture hooks immediately (existing memories remain intact and searchable) |
+| `resume` | Resume automatic recall and capture hooks |
+| `uninstall [--purge-data]` | Remove installed plugin directory (and optionally `$PLUGIN_DATA`); never deletes Qdrant collections or remote memories |
+
+### Non-Interactive Install Examples
+
+Self-hosted Mem0 HTTP server:
+
+```bash
+npx antigravity-mem0 install \
+  --mode server \
+  --server-url https://mem0.example.com \
+  --server-auth bearer \
+  --server-api-key "your-server-token" \
+  --user-id alice \
+  --store-secrets file \
+  --yes
+```
+
+Direct `oss` mode (Qdrant + local Ollama / LiteLLM gateway):
+
+```bash
+npx antigravity-mem0 install \
+  --mode oss \
+  --qdrant-url http://localhost:6333 \
+  --qdrant-collection shared_memory \
+  --qdrant-dimensions 768 \
+  --llm-base-url http://localhost:11434/v1 \
+  --llm-api-key ollama \
+  --embed-model nomic-embed-text \
+  --extract-model llama3.2 \
+  --user-id alice \
+  --store-secrets file \
+  --yes
+```
+
+Key CLI flags: `--scope global|workspace`, `--dir <path>`, `--mode oss|server`, `--qdrant-url`, `--qdrant-collection`, `--qdrant-dimensions`, `--qdrant-api-key`, `--llm-base-url`, `--llm-api-key`, `--embed-model`, `--extract-model`, `--server-url`, `--server-auth none|api-key|bearer`, `--server-api-key`, `--user-id`, `--agent-id`, `--store-secrets file|env`, `--recall true|false`, `--capture true|false`, `--node-bin <path>`, `--skip-npm-install`, `--yes`, `--non-interactive`, `--json`.
+
+## Configuration & Secret Precedence
+
+### Config Merge Order (later wins)
+
 1. Built-in defaults
 2. `<pluginRoot>/config.json` (optional local override)
-3. `$PLUGIN_DATA/config.json` (persistent across plugin updates; defaults to `~/.gemini/antigravity/plugin_data/antigravity-mem0/config.json`)
+3. `$PLUGIN_DATA/config.json` (persistent across upgrades; defaults to `~/.gemini/antigravity/plugin_data/antigravity-mem0/config.json`)
 4. `MEM0_*` environment variables
 
-Copy `config.example.json` to `$PLUGIN_DATA/config.json` (recommended) or `<pluginRoot>/config.json` and edit as needed.
+### Secret Resolution Order (later fallback)
 
-### Key Options & Environment Variables
+1. Environment variables: `MEM0_QDRANT_API_KEY`, `MEM0_LLM_API_KEY` / `OPENAI_API_KEY`, `MEM0_SERVER_API_KEY`
+2. `$PLUGIN_DATA/secrets.json` (written atomically at mode `0600` — recommended when Antigravity IDE launches without shell exports)
+3. Optional `fallbackSecretsFile` (an existing OSS `mem0.json` file)
+
+### Options & Environment Variables
 
 | JSON Key | Env Variable | Default | Description |
 |---|---|---|---|
+| `mode` | `MEM0_MODE` | `"oss"` | Backend adapter (`oss` or `server`) |
 | `userId` | `MEM0_USER_ID` | `$USER` / `"default"` | Principal identifier for memory scoping |
-| `agentId` | `MEM0_AGENT_ID` | `""` | Leave empty to share one dedup pool across agents |
-| `qdrantUrl` | `MEM0_QDRANT_URL` | `http://localhost:6333` | Qdrant REST URL |
-| `qdrantCollection` | `MEM0_QDRANT_COLLECTION` | `antigravity_memory` | Qdrant collection name |
-| `qdrantDimensions` | `MEM0_QDRANT_DIMENSIONS` | `1536` | **Must match** your embedding model & Qdrant collection |
-| — | `MEM0_QDRANT_API_KEY` | *(optional)* | Qdrant API key (omit for unauthenticated local Qdrant) |
-| `llmBaseUrl` | `MEM0_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL |
-| `embedModel` | `MEM0_EMBED_MODEL` | `text-embedding-3-small` | Embedding model ID |
-| `extractModel` | `MEM0_EXTRACT_MODEL` | `gpt-4o-mini` | Fact extraction / dedup model ID |
-| — | `MEM0_LLM_API_KEY` / `OPENAI_API_KEY` | *(required)* | API key for LLM & embedder |
-| `fallbackSecretsFile` | `MEM0_FALLBACK_SECRETS_FILE` | `""` | Optional OSS `mem0.json` path to read API keys from |
-| `recallEnabled` | `MEM0_RECALL_ENABLED` | `true` | Enable `PreInvocation` recall |
-| `recallTopK` | `MEM0_RECALL_TOP_K` | `5` | Max memories recalled per turn |
-| `recallThreshold` | `MEM0_RECALL_THRESHOLD` | `0.2` | Minimum score threshold (`0`–`1`) |
-| `recallTimeoutMs` | `MEM0_RECALL_TIMEOUT_MS` | `2500` | Hard timeout for `PreInvocation` recall |
-| `captureEnabled` | `MEM0_CAPTURE_ENABLED` | `true` | Enable `Stop` turn capture |
-| `historyDbPath` | `MEM0_HISTORY_DB_PATH` | `$PLUGIN_DATA/mem0-history.db` | Explicit SQLite audit history path |
+| `agentId` | `MEM0_AGENT_ID` | `""` | Leave empty to share one dedup pool across agents; set to isolate Antigravity |
+| `qdrantUrl` | `MEM0_QDRANT_URL` | `"http://localhost:6333"` | Qdrant REST URL (`oss` mode) |
+| `qdrantCollection` | `MEM0_QDRANT_COLLECTION` | `"antigravity_memory"` | Qdrant collection name (`oss` mode) |
+| `qdrantDimensions` | `MEM0_QDRANT_DIMENSIONS` | `1536` | Must match your collection & embedder (`oss` mode) |
+| `llmBaseUrl` | `MEM0_LLM_BASE_URL` | `"https://api.openai.com/v1"` | OpenAI-compatible base URL (`oss` mode) |
+| `embedModel` | `MEM0_EMBED_MODEL` | `"text-embedding-3-small"` | Embedding model ID (`oss` mode) |
+| `extractModel` | `MEM0_EXTRACT_MODEL` | `"gpt-4o-mini"` | Fact extraction model ID (`oss` mode) |
+| `serverUrl` | `MEM0_SERVER_URL` | `"http://localhost:8000"` | Mem0 HTTP REST server base URL (`server` mode) |
+| `serverAuthType` | `MEM0_SERVER_AUTH_TYPE` | `"none"` | Server auth (`none`, `api-key`, or `bearer`) |
+| `serverTimeoutMs` | `MEM0_SERVER_TIMEOUT_MS` | `5000` | Request timeout for `server` mode HTTP calls |
+| `fallbackSecretsFile` | `MEM0_FALLBACK_SECRETS_FILE` | `""` | Optional OSS `mem0.json` fallback path |
+| `recallEnabled` | `MEM0_RECALL_ENABLED` | `true` | Enable `PreInvocation` recall hook |
+| `recallTopK` | `MEM0_RECALL_TOP_K` | `5` | Max memories injected per turn |
+| `recallThreshold` | `MEM0_RECALL_THRESHOLD` | `0.2` | Minimum similarity score (`0`–`1`) |
+| `recallTimeoutMs` | `MEM0_RECALL_TIMEOUT_MS` | `2500` | Hard latency cap for `PreInvocation` recall |
+| `captureEnabled` | `MEM0_CAPTURE_ENABLED` | `true` | Enable async `Stop` turn capture |
+| `historyDbPath` | `MEM0_HISTORY_DB_PATH` | `$PLUGIN_DATA/mem0-history.db` | Explicit SQLite audit history path (`oss` write mode) |
 
-### Example: Local Qdrant + LiteLLM / Ollama
+## MCP Tools & Antigravity Skills
 
-```json
-{
-  "userId": "alice",
-  "agentId": "",
-  "qdrantUrl": "http://localhost:6333",
-  "qdrantCollection": "shared_memory",
-  "qdrantDimensions": 384,
-  "llmBaseUrl": "http://localhost:4000/v1",
-  "embedModel": "text-embedding-3-small",
-  "extractModel": "local-extract-model"
-}
-```
+### MCP Tools (`src/mcp-server.mjs`)
 
-## Troubleshooting
+- `mem0_search` — Semantic search scoped to `userId` (`query`, optional `topK`, `threshold`)
+- `mem0_remember` — Store one concise, self-contained durable fact (`text`)
+- `mem0_delete` — Delete a single memory by verified `id`
+- `mem0_status` — Inspect redacted config, pause/breaker state, and live backend health
 
-- **`better_sqlite3.node` ABI mismatch (`NODE_MODULE_VERSION`)**: Re-run `npm rebuild better-sqlite3` using the exact `node` binary Antigravity spawns on `PATH`.
-- **Dimension mismatch warning**: Check `GET <qdrantUrl>/collections/<qdrantCollection>` and align `qdrantDimensions` with your collection's `vectors.size` and embedding model output dimensions.
-- **No memories recalled**: Confirm `MEM0_LLM_API_KEY` (or `OPENAI_API_KEY`) is exported in Antigravity's environment or configured via `fallbackSecretsFile`, and check stderr hook logs.
+### Slash Skills
+
+- `/antigravity-mem0:search [query] [--top-k n] [--threshold f]` — Search long-term memory
+- `/antigravity-mem0:remember [fact]` — Distill a durable fact and store it via `mem0_remember`
+- `/antigravity-mem0:forget [topic or id]` — Search, confirm IDs, and delete individually
+- `/antigravity-mem0:status` — Run diagnostics and distinguish auth/dimension errors from empty results
+- `/antigravity-mem0:pause [reason]` — Pause automatic recall/capture hooks while keeping memories intact
+- `/antigravity-mem0:resume` — Resume automatic recall/capture hooks
+
+## Built-In Safety Guards & Troubleshooting
+
+- **Dimension mismatch (`oss` mode)**: Before initializing `mem0ai/oss`, the plugin checks `GET <qdrantUrl>/collections/<collection>`. If stored vector dimensions differ from `qdrantDimensions`, the engine disables itself and logs the exact mismatch to `stderr` rather than corrupting or resetting your collection. Fix `qdrantDimensions` via `antigravity-mem0 configure`.
+- **Node ABI mismatch (`nvm` / `fnm` vs system `node`)**: In `oss` mode, `mem0ai/oss` loads `better-sqlite3`. If your shell uses `nvm` while Antigravity GUI spawns `/usr/bin/node`, `install` detects the mismatch and lets you either install deps with the system `node` or pin `--node-bin` inside the installed copy's `hooks.json` & `mcp_config.json`. Alternatively, `server` mode has zero native addons.
+- **Auth rejected (`401` / `403`)**: Run `antigravity-mem0 doctor` to inspect whether `serverApiKey` / `qdrantApiKey` is missing or rejected and update it via `antigravity-mem0 configure`.
+- **Circuit breaker open**: After 3 consecutive hook errors, automatic hooks pause for 10 minutes (`$PLUGIN_DATA/breaker.json`) so agent turns stay fast; explicit MCP tools (`mem0_search`, `mem0_status`) remain available.
+- **No bulk wipes**: Neither hooks, MCP tools, nor `uninstall` ever reset collections or wipe all memories.
 
 ## Development & Testing
 
 ```bash
-npm test
+npm run check
+agy plugin validate --strict --json .
 ```
 
-To run the optional live integration smoke test against a throwaway Qdrant collection (`antigravity_mem0_smoke_test`):
+Optional live integration smoke test against a throwaway collection (`antigravity_mem0_smoke_test`, deleted on exit):
 
 ```bash
 MEM0_QDRANT_URL=http://localhost:6333 \
 MEM0_LLM_BASE_URL=http://localhost:4000/v1 \
-MEM0_LLM_API_KEY=sk-... \
+MEM0_LLM_API_KEY="your-api-key" \
 MEM0_QDRANT_DIMENSIONS=384 \
 npm run test:smoke
 ```

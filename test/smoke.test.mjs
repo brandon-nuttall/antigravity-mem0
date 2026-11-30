@@ -99,6 +99,7 @@ try {
 		"mem0_delete",
 		"mem0_remember",
 		"mem0_search",
+		"mem0_status",
 	]);
 
 	const remembered = await mcpClient.callTool({

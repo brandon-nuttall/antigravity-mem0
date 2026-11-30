@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests and release audit
+        run: npm run check
+
+      - name: Packed tarball install smoke test
+        run: |
+          TMP_E2E=$(mktemp -d)
+          npm pack --pack-destination "$TMP_E2E"
+          mkdir -p "$TMP_E2E/pkg"
+          (cd "$TMP_E2E/pkg" && npm init -y >/dev/null && npm install "$TMP_E2E"/antigravity-mem0-*.tgz)
+          PLUGIN_DATA="$TMP_E2E/data" node "$TMP_E2E/pkg/node_modules/.bin/antigravity-mem0" install \
+            --dir "$TMP_E2E/plugin" \
+            --mode server \
+            --server-url http://127.0.0.1:1 \
+            --user-id ci-user \
+            --store-secrets env \
+            --skip-npm-install \
+            --yes
+          PLUGIN_DATA="$TMP_E2E/data" node "$TMP_E2E/pkg/node_modules/.bin/antigravity-mem0" status --json
+          rm -rf "$TMP_E2E"

@@ -1,18 +1,28 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
 	extractUserText,
+	getBreakerState,
+	getPauseState,
 	isBreakerOpen,
+	isPaused,
 	loadConfig,
 	parseTranscript,
+	PLUGIN_ROOT,
 	recordFailure,
 	recordSuccess,
+	redactConfig,
+	redactUrl,
 	renderMemories,
 	resolveSecrets,
+	resolveSecretsWithSources,
+	setPaused,
 	truncateSentence,
+	writeSecrets,
 } from "../src/mem0-core.mjs";
 
 function withEnv(vars, fn) {
@@ -30,6 +40,28 @@ function withEnv(vars, fn) {
 			else process.env[key] = prev[key];
 		}
 	}
+}
+
+function runScriptWithStdin(relPath, payload, envOverrides) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, ["--no-deprecation", path.join(PLUGIN_ROOT, relPath)], {
+			cwd: PLUGIN_ROOT,
+			env: { ...process.env, ...envOverrides },
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (d) => {
+			stdout += d.toString("utf8");
+		});
+		child.stderr.on("data", (d) => {
+			stderr += d.toString("utf8");
+		});
+		child.on("error", reject);
+		child.on("close", (code) => resolve({ code, stdout, stderr }));
+		child.stdin.write(JSON.stringify(payload));
+		child.stdin.end();
+	});
 }
 
 describe("antigravity-mem0 unit tests", () => {
@@ -135,14 +167,18 @@ describe("antigravity-mem0 unit tests", () => {
 		assert.equal(parsed.assistantReply, "Final answer about Rust.");
 	});
 
-	it("loadConfig honors precedence: defaults < dataDir/config.json < MEM0_* env vars", () => {
+	it("loadConfig honors precedence and validates mode/server config", () => {
 		writeFileSync(
 			path.join(tempDir, "config.json"),
 			JSON.stringify({
+				mode: "server",
 				userId: "alice",
 				qdrantUrl: "http://localhost:6333",
 				qdrantCollection: "team_mem",
 				qdrantDimensions: 768,
+				serverUrl: "http://127.0.0.1:8000",
+				serverAuthType: "api-key",
+				serverTimeoutMs: 3200,
 				recallTopK: 8,
 			}),
 		);
@@ -150,17 +186,25 @@ describe("antigravity-mem0 unit tests", () => {
 		withEnv(
 			{
 				PLUGIN_DATA: tempDir,
+				MEM0_MODE: undefined,
 				MEM0_USER_ID: undefined,
 				MEM0_QDRANT_COLLECTION: "override_col",
 				MEM0_QDRANT_DIMENSIONS: "1024",
+				MEM0_SERVER_URL: "http://127.0.0.1:9000",
+				MEM0_SERVER_AUTH_TYPE: "bearer",
+				MEM0_SERVER_TIMEOUT_MS: "4500",
 				MEM0_RECALL_ENABLED: "false",
 			},
 			() => {
 				const cfg = loadConfig();
+				assert.equal(cfg.mode, "server");
 				assert.equal(cfg.userId, "alice");
 				assert.equal(cfg.qdrantUrl, "http://localhost:6333");
 				assert.equal(cfg.qdrantCollection, "override_col");
 				assert.equal(cfg.qdrantDimensions, 1024);
+				assert.equal(cfg.serverUrl, "http://127.0.0.1:9000");
+				assert.equal(cfg.serverAuthType, "bearer");
+				assert.equal(cfg.serverTimeoutMs, 4500);
 				assert.equal(cfg.recallTopK, 8);
 				assert.equal(cfg.recallEnabled, false);
 			},
@@ -170,65 +214,208 @@ describe("antigravity-mem0 unit tests", () => {
 		withEnv(
 			{
 				PLUGIN_DATA: tempDir,
+				MEM0_MODE: "invalid_mode",
 				MEM0_USER_ID: undefined,
 				USER: "fallback-user",
 			},
 			() => {
 				const cfg = loadConfig();
+				assert.equal(cfg.mode, "oss");
 				assert.equal(cfg.userId, "fallback-user");
 			},
 		);
 	});
 
-	it("circuit breaker opens after 3 failures and resets on success", () => {
+	it("circuit breaker opens after 3 failures, reports state, and resets on success", () => {
 		withEnv({ PLUGIN_DATA: tempDir }, () => {
 			assert.equal(isBreakerOpen(), false);
+			assert.equal(getBreakerState().failures, 0);
 			recordFailure(new Error("err 1"));
 			assert.equal(isBreakerOpen(), false);
 			recordFailure(new Error("err 2"));
 			assert.equal(isBreakerOpen(), false);
 			recordFailure(new Error("err 3"));
 			assert.equal(isBreakerOpen(), true);
+			const state = getBreakerState();
+			assert.equal(state.open, true);
+			assert.equal(state.failures, 3);
+			assert.equal(state.lastError, "err 3");
+			assert.ok(state.remainingMs > 0);
 			recordSuccess();
 			assert.equal(isBreakerOpen(), false);
+			assert.equal(getBreakerState().failures, 0);
 		});
 	});
 
-	it("resolveSecrets allows optional Qdrant key and falls back to OPENAI_API_KEY or fallbackSecretsFile", () => {
-		withEnv(
-			{
-				MEM0_QDRANT_API_KEY: undefined,
-				MEM0_LLM_API_KEY: undefined,
-				OPENAI_API_KEY: "sk-openai-test",
-			},
-			() => {
-				const secrets = resolveSecrets({ fallbackSecretsFile: "" });
-				assert.equal(secrets.qdrantApiKey, "");
-				assert.equal(secrets.llmApiKey, "sk-openai-test");
-			},
-		);
-
+	it("resolveSecrets follows env > secrets.json (0600) > fallbackSecretsFile precedence", () => {
 		const fallbackPath = path.join(tempDir, "mem0.json");
 		writeFileSync(
 			fallbackPath,
 			JSON.stringify({
 				oss: {
-					vector_store: { config: { api_key: "qdrant-file-key" } },
-					embedder: { config: { api_key: "llm-file-key" } },
+					vector_store: { config: { api_key: "qdrant-fallback-key" } },
+					embedder: { config: { api_key: "llm-fallback-key" } },
 				},
 			}),
 		);
+
 		withEnv(
 			{
+				PLUGIN_DATA: tempDir,
 				MEM0_QDRANT_API_KEY: undefined,
 				MEM0_LLM_API_KEY: undefined,
 				OPENAI_API_KEY: undefined,
+				MEM0_SERVER_API_KEY: undefined,
+			},
+			() => {
+				// Tier 3: fallbackSecretsFile
+				let res = resolveSecretsWithSources({ fallbackSecretsFile: fallbackPath });
+				assert.equal(res.secrets.qdrantApiKey, "qdrant-fallback-key");
+				assert.equal(res.sources.qdrantApiKey, "fallbackSecretsFile");
+				assert.equal(res.secrets.llmApiKey, "llm-fallback-key");
+				assert.equal(res.sources.llmApiKey, "fallbackSecretsFile");
+				assert.equal(res.sources.serverApiKey, "unset");
+
+				// Tier 2: $PLUGIN_DATA/secrets.json with 0600 mode overrides fallback
+				const secFile = writeSecrets(
+					{
+						qdrantApiKey: "qdrant-stored-key",
+						llmApiKey: "llm-stored-key",
+						serverApiKey: "server-stored-key",
+					},
+					tempDir,
+				);
+				assert.equal(statSync(secFile).mode & 0o777, 0o600);
+
+				res = resolveSecretsWithSources({ fallbackSecretsFile: fallbackPath });
+				assert.equal(res.secrets.qdrantApiKey, "qdrant-stored-key");
+				assert.equal(res.sources.qdrantApiKey, "secrets.json");
+				assert.equal(res.secrets.llmApiKey, "llm-stored-key");
+				assert.equal(res.sources.llmApiKey, "secrets.json");
+				assert.equal(res.secrets.serverApiKey, "server-stored-key");
+				assert.equal(res.sources.serverApiKey, "secrets.json");
+			},
+		);
+
+		// Tier 1: Env vars override secrets.json
+		withEnv(
+			{
+				PLUGIN_DATA: tempDir,
+				MEM0_QDRANT_API_KEY: "qdrant-env-key",
+				MEM0_LLM_API_KEY: undefined,
+				OPENAI_API_KEY: "test-openai-key",
+				MEM0_SERVER_API_KEY: "server-env-key",
 			},
 			() => {
 				const secrets = resolveSecrets({ fallbackSecretsFile: fallbackPath });
-				assert.equal(secrets.qdrantApiKey, "qdrant-file-key");
-				assert.equal(secrets.llmApiKey, "llm-file-key");
+				assert.equal(secrets.qdrantApiKey, "qdrant-env-key");
+				assert.equal(secrets.llmApiKey, "test-openai-key");
+				assert.equal(secrets.serverApiKey, "server-env-key");
 			},
 		);
+	});
+
+	it("setPaused/isPaused/getPauseState persist pause state atomically with 0600 permissions", () => {
+		withEnv({ PLUGIN_DATA: tempDir }, () => {
+			assert.equal(isPaused(), false);
+			assert.deepEqual(getPauseState(), { paused: false, reason: "", updatedAt: null });
+
+			const paused = setPaused(true, "private debugging");
+			assert.equal(paused.paused, true);
+			assert.equal(paused.reason, "private debugging");
+			assert.equal(isPaused(), true);
+			assert.equal(statSync(path.join(tempDir, "paused.json")).mode & 0o777, 0o600);
+
+			const resumed = setPaused(false);
+			assert.equal(resumed.paused, false);
+			assert.equal(resumed.reason, "");
+			assert.equal(isPaused(), false);
+		});
+	});
+
+	it("redactConfig masks URL credentials and never exposes secret values", () => {
+		assert.equal(redactUrl("http://alice:supersecret@localhost:6333/col"), "http://alice:***@localhost:6333/col");
+		const redacted = redactConfig(
+			{
+				mode: "server",
+				userId: "alice",
+				qdrantUrl: "http://user:qpass@localhost:6333",
+				llmBaseUrl: "https://api.openai.com/v1",
+				serverUrl: "http://svc:spass@localhost:8000",
+				customApiKey: "must-not-leak",
+			},
+			{
+				secrets: {
+					qdrantApiKey: "secret-q",
+					llmApiKey: "",
+					serverApiKey: "secret-s",
+				},
+				sources: {
+					qdrantApiKey: "env",
+					llmApiKey: "unset",
+					serverApiKey: "secrets.json",
+				},
+			},
+		);
+		const serialized = JSON.stringify(redacted);
+		assert.equal(serialized.includes("supersecret"), false);
+		assert.equal(serialized.includes("qpass"), false);
+		assert.equal(serialized.includes("spass"), false);
+		assert.equal(serialized.includes("must-not-leak"), false);
+		assert.equal(serialized.includes("secret-q"), false);
+		assert.equal(serialized.includes("secret-s"), false);
+		assert.equal(redacted.secrets.qdrantApiKeySet, true);
+		assert.equal(redacted.secrets.llmApiKeySet, false);
+		assert.equal(redacted.secrets.serverApiKeySet, true);
+		assert.equal(redacted.secrets.sources.serverApiKey, "secrets.json");
+	});
+
+	it("PreInvocation and Stop hooks fast-path immediately when paused", async () => {
+		withEnv({ PLUGIN_DATA: tempDir }, () => {
+			setPaused(true, "paused for test");
+		});
+		const transcriptPath = path.join(tempDir, "transcript.jsonl");
+		writeFileSync(
+			transcriptPath,
+			[
+				JSON.stringify({
+					step_index: 0,
+					type: "USER_INPUT",
+					source: "USER_EXPLICIT",
+					content: "<USER_REQUEST>\nRemember that I prefer Rust over Go.\n</USER_REQUEST>",
+				}),
+				JSON.stringify({
+					step_index: 1,
+					type: "PLANNER_RESPONSE",
+					source: "MODEL",
+					content: "Understood, I will keep your Rust preference in mind for CLI projects.",
+				}),
+			].join("\n") + "\n",
+		);
+
+		const preRes = await runScriptWithStdin(
+			"src/hook-pre-invocation.mjs",
+			{
+				conversationId: "paused-conv",
+				transcriptPath,
+				lastUserInput: "Remember that I prefer Rust over Go.",
+			},
+			{ PLUGIN_DATA: tempDir },
+		);
+		assert.equal(preRes.code, 0);
+		assert.deepEqual(JSON.parse(preRes.stdout.trim()), {});
+
+		const stopRes = await runScriptWithStdin(
+			"src/hook-stop.mjs",
+			{
+				conversationId: "paused-conv",
+				transcriptPath,
+				terminationReason: "NO_TOOL_CALL",
+			},
+			{ PLUGIN_DATA: tempDir },
+		);
+		assert.equal(stopRes.code, 0);
+		assert.deepEqual(JSON.parse(stopRes.stdout.trim()), { decision: "allow" });
+		assert.equal(existsSync(path.join(tempDir, "queue")), false);
 	});
 });

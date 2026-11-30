@@ -1,10 +1,14 @@
 node_modules/
 config.json
+secrets.json
 .env
 .env.*
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-*
+*.tgz
 *.log
 .DS_Store
 coverage/

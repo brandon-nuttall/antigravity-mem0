@@ -1,20 +1,68 @@
 {
   "name": "antigravity-mem0",
   "version": "0.1.0",
-  "description": "Generic self-hosted / OSS Mem0 memory plugin for Antigravity (MCP tools + lifecycle recall/capture hooks) backed by Qdrant and OpenAI-compatible endpoints.",
+  "description": "Self-hosted / OSS Mem0 long-term memory plugin and interactive installer for Google Antigravity (Qdrant + OpenAI-compatible or self-hosted Mem0 HTTP server).",
   "type": "module",
   "license": "MIT",
+  "author": {
+    "name": "Brandon Nuttall",
+    "url": "https://github.com/brandon-nuttall"
+  },
+  "homepage": "https://github.com/brandon-nuttall/antigravity-mem0#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brandon-nuttall/antigravity-mem0.git"
+  },
+  "bugs": {
+    "url": "https://github.com/brandon-nuttall/antigravity-mem0/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "mem0",
+    "memory",
+    "mcp",
+    "qdrant",
+    "self-hosted",
+    "oss",
+    "ai-agent"
+  ],
+  "bin": {
+    "antigravity-mem0": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "rules/",
+    "skills/",
+    "assets/",
+    "plugin.json",
+    "hooks.json",
+    "mcp_config.json",
+    "config.example.json",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs",
-    "test:smoke": "node --no-deprecation test/smoke.test.mjs"
+    "test": "node --test test/unit.test.mjs test/server-backend.test.mjs test/cli.test.mjs",
+    "test:smoke": "node --no-deprecation test/smoke.test.mjs",
+    "audit:release": "node scripts/audit-release.mjs",
+    "check": "npm test && npm run audit:release",
+    "prepublishOnly": "npm run check"
   },
   "dependencies": {
-    "mem0ai": "3.3.1",
-    "@qdrant/js-client-rest": "1.18.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "@qdrant/js-client-rest": "1.18.0",
+    "mem0ai": "3.3.1",
     "zod": "^3.25.0"
+  },
+  "overrides": {
+    "@qdrant/js-client-rest": "1.18.0"
   }
 }
