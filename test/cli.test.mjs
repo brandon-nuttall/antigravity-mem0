@@ -5,7 +5,8 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { PLUGIN_ROOT } from "../src/mem0-core.mjs";
+import { detectNodeBinaries, resolvePluginNodeBin } from "../src/installer.mjs";
+import { getPackageVersion, PLUGIN_ROOT } from "../src/mem0-core.mjs";
 
 const CLI_PATH = path.join(PLUGIN_ROOT, "bin", "cli.mjs");
 
@@ -58,7 +59,7 @@ describe("antigravity-mem0 CLI tests", () => {
 	it("supports --version and --help", async () => {
 		const ver = await runCli(["--version"]);
 		assert.equal(ver.code, 0);
-		assert.equal(ver.stdout.trim(), "0.1.0");
+		assert.equal(ver.stdout.trim(), getPackageVersion());
 
 		const help = await runCli(["--help"]);
 		assert.equal(help.code, 0);
@@ -236,5 +237,49 @@ describe("antigravity-mem0 CLI tests", () => {
 			PLUGIN_DATA: ossDataDir,
 		});
 		assert.equal(ossDocFail.code, 1);
+	});
+
+	it("pins explicit --node-bin in installed manifests only and detects GUI Node ABI", async () => {
+		const nodeInfo = detectNodeBinaries();
+		assert.equal(nodeInfo.current.path, process.execPath);
+		assert.equal(typeof nodeInfo.needsDesktopNodePin, "boolean");
+
+		const pinPluginDir = path.join(tempRoot, "pinned-plugin");
+		const pinDataDir = path.join(tempRoot, "pinned-data");
+		const res = await runCli(
+			[
+				"install",
+				"--dir",
+				pinPluginDir,
+				"--mode",
+				"server",
+				"--server-url",
+				"http://127.0.0.1:1",
+				"--user-id",
+				"alice",
+				"--store-secrets",
+				"env",
+				"--node-bin",
+				process.execPath,
+				"--skip-npm-install",
+				"--yes",
+			],
+			{ PLUGIN_DATA: pinDataDir },
+		);
+		assert.equal(res.code, 0, res.stderr);
+
+		assert.equal(resolvePluginNodeBin(pinPluginDir), process.execPath);
+		const installedMcp = JSON.parse(readFileSync(path.join(pinPluginDir, "mcp_config.json"), "utf8"));
+		assert.equal(installedMcp.mcpServers["antigravity-mem0"].command, process.execPath);
+
+		const installedHooks = JSON.parse(readFileSync(path.join(pinPluginDir, "hooks.json"), "utf8"));
+		assert.ok(installedHooks["antigravity-mem0"].PreInvocation[0].command.startsWith(process.execPath));
+		assert.ok(installedHooks["antigravity-mem0"].Stop[0].command.startsWith(process.execPath));
+
+		// Source repository manifests must remain portable ("node")
+		const repoMcp = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "mcp_config.json"), "utf8"));
+		assert.equal(repoMcp.mcpServers["antigravity-mem0"].command, "node");
+		const repoHooks = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"));
+		assert.ok(repoHooks["antigravity-mem0"].PreInvocation[0].command.startsWith("node "));
 	});
 });

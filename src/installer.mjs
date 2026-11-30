@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
 	accessSync,
 	chmodSync,
@@ -205,8 +205,21 @@ export function detectNodeBinaries(explicitNodeBin = "") {
 	}
 
 	const defaultPath = candidates[0] ?? null;
+
+	const standardSystemPaths =
+		process.platform === "win32"
+			? []
+			: ["/usr/bin/node", "/usr/local/bin/node", "/opt/homebrew/bin/node"];
+	for (const sysPath of standardSystemPaths) {
+		if (seen.has(sysPath) || !isExecutableFile(sysPath)) continue;
+		seen.add(sysPath);
+		const info = probeNodeBinary(sysPath);
+		if (info) candidates.push(info);
+	}
+
 	const systemCandidate =
-		candidates.find((c) => c.path === "/usr/bin/node" || c.path === "/usr/local/bin/node") ?? null;
+		candidates.find((c) => standardSystemPaths.includes(c.path)) ?? null;
+	const guiDefaultNode = systemCandidate ?? defaultPath;
 
 	let explicit = null;
 	if (explicitNodeBin) {
@@ -215,17 +228,44 @@ export function detectNodeBinaries(explicitNodeBin = "") {
 	}
 
 	const abiMismatch = Boolean(
-		defaultPath && defaultPath.modules !== current.modules,
+		(guiDefaultNode && guiDefaultNode.modules !== current.modules) ||
+			(defaultPath && defaultPath.modules !== current.modules),
+	);
+	const isVersionManagerNode = Boolean(
+		/([/\\]\.(nvm|fnm|volta|asdf|mise|nodenv)[/\\]|[/\\]nvm[/\\])/i.test(current.path),
+	);
+	const needsDesktopNodePin = Boolean(
+		abiMismatch ||
+			(isVersionManagerNode && (!guiDefaultNode || guiDefaultNode.path !== current.path)),
 	);
 
 	return {
 		current,
 		defaultPath,
 		systemCandidate,
+		guiDefaultNode,
 		explicit,
 		candidates,
 		abiMismatch,
+		isVersionManagerNode,
+		needsDesktopNodePin,
 	};
+}
+
+export function resolvePluginNodeBin(pluginDir = PLUGIN_ROOT) {
+	const mcpPath = path.join(pluginDir, "mcp_config.json");
+	if (existsSync(mcpPath)) {
+		try {
+			const mcp = JSON.parse(readFileSync(mcpPath, "utf8"));
+			const cmd = mcp?.mcpServers?.["antigravity-mem0"]?.command;
+			if (typeof cmd === "string" && cmd.trim() && cmd.trim() !== "node") {
+				return cmd.trim();
+			}
+		} catch {
+			// Fall back to current process.execPath if mcp_config.json cannot be parsed.
+		}
+	}
+	return process.execPath;
 }
 
 function quoteShellToken(token) {
@@ -287,9 +327,10 @@ export function checkBetterSqliteAbi(pluginDir = PLUGIN_ROOT, nodeBin = process.
 			],
 			{ cwd: pluginDir, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"] },
 		);
+		const probed = probeNodeBinary(nodeBin);
 		return {
 			status: "pass",
-			message: `better-sqlite3 loads cleanly under ${nodeBin} (${process.version})`,
+			message: `better-sqlite3 loads cleanly under ${nodeBin} (${probed?.version ?? process.version})`,
 		};
 	} catch (error) {
 		const detail = error?.stderr?.trim() || error?.message || "native module load failed";
@@ -300,7 +341,33 @@ export function checkBetterSqliteAbi(pluginDir = PLUGIN_ROOT, nodeBin = process.
 	}
 }
 
-export function installDependencies(targetDir, targetNodeBin = process.execPath, mode = "oss") {
+function runCommandAsync(command, args, options) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", (d) => {
+			stdout += d.toString("utf8");
+		});
+		child.stderr.on("data", (d) => {
+			stderr += d.toString("utf8");
+		});
+		child.on("error", reject);
+		child.on("close", (code) => {
+			if (code === 0) {
+				resolve({ stdout, stderr });
+				return;
+			}
+			const err = new Error(`${command} ${args.join(" ")} failed with exit code ${code}: ${stderr.trim() || stdout.trim()}`);
+			err.stderr = stderr;
+			err.stdout = stdout;
+			err.status = code;
+			reject(err);
+		});
+	});
+}
+
+export async function installDependencies(targetDir, targetNodeBin = process.execPath, mode = "oss") {
 	const binDir = path.dirname(targetNodeBin);
 	const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
 	const siblingNpm = path.join(binDir, npmBin);
@@ -310,11 +377,9 @@ export function installDependencies(targetDir, targetNodeBin = process.execPath,
 		PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
 	};
 
-	execFileSync(npmExec, ["install", "--omit=dev", "--no-audit", "--no-fund"], {
+	await runCommandAsync(npmExec, ["install", "--omit=dev", "--no-audit", "--no-fund"], {
 		cwd: targetDir,
 		env,
-		encoding: "utf8",
-		stdio: ["ignore", "pipe", "pipe"],
 	});
 
 	if (mode !== "oss") {
@@ -327,11 +392,9 @@ export function installDependencies(targetDir, targetNodeBin = process.execPath,
 	}
 
 	try {
-		execFileSync(npmExec, ["rebuild", "better-sqlite3"], {
+		await runCommandAsync(npmExec, ["rebuild", "better-sqlite3"], {
 			cwd: targetDir,
 			env,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "pipe"],
 		});
 	} catch (error) {
 		return {
@@ -567,7 +630,7 @@ export async function runDoctor({ pluginDir = PLUGIN_ROOT, checkAbi = true } = {
 	});
 
 	if (config.mode === "oss" && checkAbi) {
-		const abi = checkBetterSqliteAbi(pluginDir, process.execPath);
+		const abi = checkBetterSqliteAbi(pluginDir, resolvePluginNodeBin(pluginDir));
 		checks.push({ id: "sqlite_abi", ...abi });
 	} else {
 		checks.push({

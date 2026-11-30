@@ -615,41 +615,47 @@ async function handleInstall(values) {
 	let targetNodeBin = nodeInfo.explicit ? nodeInfo.explicit.path : nodeInfo.current.path;
 	let shouldPinNode = Boolean(values["node-bin"]);
 
-	if (!values["node-bin"] && nodeInfo.abiMismatch && nodeInfo.defaultPath) {
+	if (!values["node-bin"] && nodeInfo.needsDesktopNodePin) {
+		const guiNode = nodeInfo.guiDefaultNode;
+		const guiMajor = guiNode ? Number(guiNode.version.replace(/^v/, "").split(".")[0]) : 0;
+		const canUseSystemNode = Boolean(guiNode && guiMajor >= 20 && guiNode.path !== nodeInfo.current.path);
+
 		if (interactive) {
+			const guiDesc = guiNode
+				? `${guiNode.path} (${guiNode.version}, ABI ${guiNode.modules})`
+				: "none on standard system PATH (/usr/bin/node)";
 			process.stdout.write(
-				`\nNotice: Current Node (${nodeInfo.current.path} ${nodeInfo.current.version}, ABI ${nodeInfo.current.modules}) differs from default PATH Node (${nodeInfo.defaultPath.path} ${nodeInfo.defaultPath.version}, ABI ${nodeInfo.defaultPath.modules}).\n`,
+				`\nNotice: Antigravity Desktop GUI runs with a minimal system PATH (system Node: ${guiDesc}), while your shell is running ${nodeInfo.current.path} (${nodeInfo.current.version}, ABI ${nodeInfo.current.modules}).\n`,
 			);
+			const options = [
+				{
+					label: `Pin ${nodeInfo.current.path} (${nodeInfo.current.version}) in installed manifests`,
+					value: "pin-current",
+					hint: "Recommended for Desktop GUI / nvm / fnm",
+				},
+			];
+			if (canUseSystemNode) {
+				options.push({
+					label: `Use system ${guiNode.path} (${guiNode.version})`,
+					value: "use-system",
+					hint: "Installs dependencies under system Node for portable manifests",
+				});
+			}
 			const choice = await promptSelect(
 				"Which Node binary should installed hooks and MCP server use?",
-				[
-					{
-						label: `Pin ${nodeInfo.current.path} (${nodeInfo.current.version}) in installed manifests`,
-						value: "pin-current",
-						hint: "Recommended when running under nvm/fnm",
-					},
-					{
-						label: `Use default PATH ${nodeInfo.defaultPath.path} (${nodeInfo.defaultPath.version})`,
-						value: "use-default",
-					},
-				],
+				options,
 				0,
 			);
-			if (choice === "pin-current") {
+			if (choice === "use-system" && canUseSystemNode) {
+				targetNodeBin = guiNode.path;
+				shouldPinNode = false;
+			} else {
 				targetNodeBin = nodeInfo.current.path;
 				shouldPinNode = true;
-			} else {
-				targetNodeBin = nodeInfo.defaultPath.path;
-				shouldPinNode = false;
 			}
 		} else {
-			const defaultMajor = Number(nodeInfo.defaultPath.version.replace(/^v/, "").split(".")[0]);
-			if (defaultMajor >= 20) {
-				targetNodeBin = nodeInfo.defaultPath.path;
-			} else {
-				targetNodeBin = nodeInfo.current.path;
-				shouldPinNode = true;
-			}
+			targetNodeBin = nodeInfo.current.path;
+			shouldPinNode = true;
 		}
 	}
 
@@ -671,7 +677,7 @@ async function handleInstall(values) {
 		if (!values.json) {
 			process.stdout.write(`Installing production dependencies in ${targetDir}...\n`);
 		}
-		depResult = installDependencies(targetDir, targetNodeBin, finalConfig.mode);
+		depResult = await installDependencies(targetDir, targetNodeBin, finalConfig.mode);
 		if (!depResult.ok) {
 			throw new Error(`Dependency/ABI verification failed: ${depResult.error}`);
 		}
