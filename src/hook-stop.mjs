@@ -5,6 +5,7 @@ import {
 	ensureDir,
 	getDataDir,
 	isBreakerOpen,
+	isPaused,
 	loadConfig,
 	parseTranscript,
 	PLUGIN_ROOT,
@@ -35,7 +36,12 @@ async function readStdinJson() {
 
 function mainSync(payload) {
 	const config = loadConfig();
-	if (!config.captureEnabled || payload?.terminationReason !== "NO_TOOL_CALL" || isBreakerOpen()) {
+	if (
+		!config.captureEnabled ||
+		isPaused() ||
+		payload?.terminationReason !== "NO_TOOL_CALL" ||
+		isBreakerOpen()
+	) {
 		return;
 	}
 

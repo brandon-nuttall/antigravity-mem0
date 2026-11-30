@@ -23,12 +23,27 @@ const MEMORY_HEADER =
 const BREAKER_FAILURE_THRESHOLD = 3;
 const BREAKER_COOLDOWN_MS = 10 * 60_000;
 const STATE_MAX_AGE_MS = 14 * 24 * 60 * 60_000;
+const VALID_MODES = new Set(["oss", "server"]);
+const VALID_AUTH_TYPES = new Set(["none", "api-key", "bearer"]);
 
 export function redirectConsoleToStderr() {
 	const toStderr = (...args) => console.error(...args);
 	console.log = toStderr;
 	console.info = toStderr;
 	console.debug = toStderr;
+}
+
+export function getPackageVersion() {
+	try {
+		const raw = readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8");
+		const parsed = JSON.parse(raw);
+		if (typeof parsed?.version === "string" && parsed.version.trim()) {
+			return parsed.version.trim();
+		}
+	} catch {
+		// Fall back to release baseline version if package.json cannot be read.
+	}
+	return "0.1.0";
 }
 
 export function expandHome(targetPath) {
@@ -48,11 +63,19 @@ export function ensureDir(dirPath, mode = 0o700) {
 	return dirPath;
 }
 
-export function getDataDir() {
+export function resolveDataDir() {
 	const raw =
 		process.env.PLUGIN_DATA ||
 		path.join(homedir(), ".gemini", "antigravity", "plugin_data", "antigravity-mem0");
-	return ensureDir(expandHome(raw), 0o700);
+	return expandHome(raw);
+}
+
+export function getDataDir() {
+	return ensureDir(resolveDataDir(), 0o700);
+}
+
+export function secretsFilePath(dataDir = resolveDataDir()) {
+	return path.join(dataDir, "secrets.json");
 }
 
 function parseBoolEnv(value, fallback) {
@@ -69,6 +92,22 @@ function parseNumEnv(value, fallback) {
 	return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+function normalizeMode(value, fallback = "oss") {
+	if (value === undefined || value === null || value === "") return fallback;
+	const norm = String(value).trim().toLowerCase();
+	if (VALID_MODES.has(norm)) return norm;
+	console.error(`[antigravity-mem0] invalid mode "${value}", falling back to "${fallback}"`);
+	return fallback;
+}
+
+function normalizeAuthType(value, fallback = "none") {
+	if (value === undefined || value === null || value === "") return fallback;
+	const norm = String(value).trim().toLowerCase();
+	if (VALID_AUTH_TYPES.has(norm)) return norm;
+	console.error(`[antigravity-mem0] invalid serverAuthType "${value}", falling back to "${fallback}"`);
+	return fallback;
+}
+
 function readOptionalConfigFile(filePath, label) {
 	try {
 		if (existsSync(filePath)) {
@@ -83,6 +122,7 @@ function readOptionalConfigFile(filePath, label) {
 
 export function loadConfig() {
 	const defaults = {
+		mode: "oss",
 		userId: "",
 		agentId: "",
 		metadataSource: "antigravity",
@@ -93,6 +133,9 @@ export function loadConfig() {
 		llmBaseUrl: "https://api.openai.com/v1",
 		embedModel: "text-embedding-3-small",
 		extractModel: "gpt-4o-mini",
+		serverUrl: "http://localhost:8000",
+		serverAuthType: "none",
+		serverTimeoutMs: 5000,
 		fallbackSecretsFile: "",
 		recallEnabled: true,
 		recallTopK: 5,
@@ -106,10 +149,15 @@ export function loadConfig() {
 	};
 
 	const pluginConfig = readOptionalConfigFile(path.join(PLUGIN_ROOT, "config.json"), "plugin config.json");
-	const dataConfig = readOptionalConfigFile(path.join(getDataDir(), "config.json"), "data config.json");
+	const dataConfig = readOptionalConfigFile(path.join(resolveDataDir(), "config.json"), "data config.json");
 
 	const merged = { ...defaults, ...pluginConfig, ...dataConfig };
+	merged.mode = normalizeMode(merged.mode, "oss");
+	merged.serverAuthType = normalizeAuthType(merged.serverAuthType, "none");
 
+	if (process.env.MEM0_MODE !== undefined && process.env.MEM0_MODE !== "") {
+		merged.mode = normalizeMode(process.env.MEM0_MODE, merged.mode);
+	}
 	if (process.env.MEM0_USER_ID !== undefined && process.env.MEM0_USER_ID !== "") {
 		merged.userId = process.env.MEM0_USER_ID;
 	}
@@ -127,6 +175,11 @@ export function loadConfig() {
 	if (process.env.MEM0_LLM_BASE_URL) merged.llmBaseUrl = process.env.MEM0_LLM_BASE_URL;
 	if (process.env.MEM0_EMBED_MODEL) merged.embedModel = process.env.MEM0_EMBED_MODEL;
 	if (process.env.MEM0_EXTRACT_MODEL) merged.extractModel = process.env.MEM0_EXTRACT_MODEL;
+	if (process.env.MEM0_SERVER_URL) merged.serverUrl = process.env.MEM0_SERVER_URL;
+	if (process.env.MEM0_SERVER_AUTH_TYPE !== undefined && process.env.MEM0_SERVER_AUTH_TYPE !== "") {
+		merged.serverAuthType = normalizeAuthType(process.env.MEM0_SERVER_AUTH_TYPE, merged.serverAuthType);
+	}
+	merged.serverTimeoutMs = parseNumEnv(process.env.MEM0_SERVER_TIMEOUT_MS, merged.serverTimeoutMs);
 	if (process.env.MEM0_FALLBACK_SECRETS_FILE !== undefined) {
 		merged.fallbackSecretsFile = process.env.MEM0_FALLBACK_SECRETS_FILE;
 	}
@@ -144,126 +197,138 @@ export function loadConfig() {
 	return merged;
 }
 
-export function resolveSecrets(config) {
-	let qdrantApiKey = process.env.MEM0_QDRANT_API_KEY || "";
-	let llmApiKey = process.env.MEM0_LLM_API_KEY || process.env.OPENAI_API_KEY || "";
+export function readStoredSecrets(dataDir = resolveDataDir()) {
+	const parsed = readJsonSafe(secretsFilePath(dataDir), {});
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return { qdrantApiKey: "", llmApiKey: "", serverApiKey: "" };
+	}
+	return {
+		qdrantApiKey: typeof parsed.qdrantApiKey === "string" ? parsed.qdrantApiKey : "",
+		llmApiKey: typeof parsed.llmApiKey === "string" ? parsed.llmApiKey : "",
+		serverApiKey: typeof parsed.serverApiKey === "string" ? parsed.serverApiKey : "",
+	};
+}
 
-	if ((!qdrantApiKey || !llmApiKey) && config.fallbackSecretsFile) {
+export function writeSecrets(secrets, dataDir = getDataDir()) {
+	const payload = {};
+	if (typeof secrets?.qdrantApiKey === "string" && secrets.qdrantApiKey) {
+		payload.qdrantApiKey = secrets.qdrantApiKey;
+	}
+	if (typeof secrets?.llmApiKey === "string" && secrets.llmApiKey) {
+		payload.llmApiKey = secrets.llmApiKey;
+	}
+	if (typeof secrets?.serverApiKey === "string" && secrets.serverApiKey) {
+		payload.serverApiKey = secrets.serverApiKey;
+	}
+	const target = secretsFilePath(dataDir);
+	writeJsonAtomic(target, payload);
+	return target;
+}
+
+export function resolveSecretsWithSources(config = {}) {
+	const envQdrant = process.env.MEM0_QDRANT_API_KEY || "";
+	const envLlm = process.env.MEM0_LLM_API_KEY || process.env.OPENAI_API_KEY || "";
+	const envServer = process.env.MEM0_SERVER_API_KEY || "";
+
+	const stored = readStoredSecrets();
+	let fallbackQdrant = "";
+	let fallbackLlm = "";
+
+	if (config?.fallbackSecretsFile) {
 		try {
 			const raw = JSON.parse(readFileSync(expandHome(config.fallbackSecretsFile), "utf8"));
 			const oss = raw?.oss ?? {};
-			if (!qdrantApiKey) qdrantApiKey = oss?.vector_store?.config?.api_key || "";
-			if (!llmApiKey) llmApiKey = oss?.embedder?.config?.api_key || oss?.llm?.config?.api_key || "";
+			fallbackQdrant = typeof oss?.vector_store?.config?.api_key === "string" ? oss.vector_store.config.api_key : "";
+			const embedKey = typeof oss?.embedder?.config?.api_key === "string" ? oss.embedder.config.api_key : "";
+			const llmKey = typeof oss?.llm?.config?.api_key === "string" ? oss.llm.config.api_key : "";
+			fallbackLlm = embedKey || llmKey || "";
 		} catch {
-			// Fallback file absent or unreadable; caller handles missing LLM key.
+			// Fallback file absent or unreadable; caller handles missing keys.
 		}
 	}
 
-	return { qdrantApiKey, llmApiKey };
+	const pick = (envVal, storedVal, fallbackVal) => {
+		if (envVal) return { value: envVal, source: "env" };
+		if (storedVal) return { value: storedVal, source: "secrets.json" };
+		if (fallbackVal) return { value: fallbackVal, source: "fallbackSecretsFile" };
+		return { value: "", source: "unset" };
+	};
+
+	const q = pick(envQdrant, stored.qdrantApiKey, fallbackQdrant);
+	const l = pick(envLlm, stored.llmApiKey, fallbackLlm);
+	const s = pick(envServer, stored.serverApiKey, "");
+
+	return {
+		secrets: {
+			qdrantApiKey: q.value,
+			llmApiKey: l.value,
+			serverApiKey: s.value,
+		},
+		sources: {
+			qdrantApiKey: q.source,
+			llmApiKey: l.source,
+			serverApiKey: s.source,
+		},
+	};
+}
+
+export function resolveSecrets(config = {}) {
+	return resolveSecretsWithSources(config).secrets;
+}
+
+export function redactUrl(rawUrl) {
+	if (typeof rawUrl !== "string" || !rawUrl) return rawUrl;
+	try {
+		const parsed = new URL(rawUrl);
+		if (!parsed.username && !parsed.password) return rawUrl;
+		if (parsed.password) parsed.password = "***";
+		return parsed.toString();
+	} catch {
+		return rawUrl;
+	}
+}
+
+export function redactConfig(config = {}, resolved = null) {
+	const out = {};
+	for (const [key, value] of Object.entries(config)) {
+		if (/key|secret|token|password/i.test(key)) continue;
+		if (key === "qdrantUrl" || key === "llmBaseUrl" || key === "serverUrl") {
+			out[key] = redactUrl(value);
+		} else {
+			out[key] = value;
+		}
+	}
+
+	let secrets;
+	let sources = null;
+	if (resolved && resolved.secrets && resolved.sources) {
+		secrets = resolved.secrets;
+		sources = resolved.sources;
+	} else if (resolved && typeof resolved === "object") {
+		secrets = resolved;
+	} else {
+		const res = resolveSecretsWithSources(config);
+		secrets = res.secrets;
+		sources = res.sources;
+	}
+
+	out.secrets = {
+		qdrantApiKeySet: Boolean(secrets?.qdrantApiKey),
+		llmApiKeySet: Boolean(secrets?.llmApiKey),
+		serverApiKeySet: Boolean(secrets?.serverApiKey),
+		...(sources ? { sources } : {}),
+	};
+	return out;
 }
 
 export async function verifyQdrantDimensions(config, qdrantApiKey) {
-	const base = config.qdrantUrl.replace(/\/+$/, "");
-	const url = `${base}/collections/${encodeURIComponent(config.qdrantCollection)}`;
-	const headers = qdrantApiKey ? { "api-key": qdrantApiKey } : {};
-	try {
-		const response = await fetch(url, {
-			headers,
-			signal: AbortSignal.timeout(2000),
-		});
-		if (response.ok) {
-			const body = await response.json();
-			const vectors = body?.result?.config?.params?.vectors;
-			const stored = vectors?.size ?? vectors?.[""]?.size;
-			if (stored != null && stored !== config.qdrantDimensions) {
-				console.error(
-					`[antigravity-mem0] memory disabled: collection ${config.qdrantCollection} stores ${stored}-dim vectors, qdrantDimensions is ${config.qdrantDimensions}`,
-				);
-				return false;
-			}
-		} else if (response.status !== 404) {
-			console.error(`[antigravity-mem0] collection metadata check HTTP ${response.status}; continuing`);
-		}
-	} catch (error) {
-		console.error(`[antigravity-mem0] collection size check skipped: ${error?.message ?? error}`);
-	}
-	return true;
+	const { verifyQdrantDimensions: verifyDims } = await import("./backends/oss-backend.mjs");
+	return verifyDims(config, qdrantApiKey);
 }
 
 export async function createMemoryEngine(config, { readOnly = false } = {}) {
-	process.env.MEM0_TELEMETRY = config.telemetry ? "true" : "false";
-
-	const { qdrantApiKey, llmApiKey } = resolveSecrets(config);
-	if (!llmApiKey) {
-		console.error(
-			"[antigravity-mem0] missing MEM0_LLM_API_KEY / OPENAI_API_KEY (and no fallbackSecretsFile key found)",
-		);
-		return null;
-	}
-
-	const dimsOk = await verifyQdrantDimensions(config, qdrantApiKey);
-	if (!dimsOk) return null;
-
-	const historyDbPath = readOnly
-		? ":memory:"
-		: expandHome(config.historyDbPath || path.join(getDataDir(), "mem0-history.db"));
-
-	if (historyDbPath !== ":memory:") {
-		ensureDir(path.dirname(historyDbPath), 0o700);
-	}
-
-	const { Memory } = await import("mem0ai/oss");
-	const instance = new Memory({
-		version: "v1.1",
-		embedder: {
-			provider: "openai",
-			config: {
-				model: config.embedModel,
-				apiKey: llmApiKey,
-				baseURL: config.llmBaseUrl,
-				embeddingDims: config.qdrantDimensions,
-			},
-		},
-		llm: {
-			provider: "openai",
-			config: {
-				model: config.extractModel,
-				apiKey: llmApiKey,
-				baseURL: config.llmBaseUrl,
-			},
-		},
-		vectorStore: {
-			provider: "qdrant",
-			config: {
-				collectionName: config.qdrantCollection,
-				url: config.qdrantUrl,
-				...(qdrantApiKey ? { apiKey: qdrantApiKey } : {}),
-				embeddingModelDims: config.qdrantDimensions,
-				onDisk: true,
-			},
-		},
-		historyStore: {
-			provider: "sqlite",
-			config: { historyDbPath },
-		},
-		historyDbPath,
-	});
-
-	if (!readOnly) {
-		try {
-			const sqlite = instance?.db?.db;
-			if (sqlite && typeof sqlite.pragma === "function") {
-				sqlite.pragma("journal_mode = WAL");
-				sqlite.pragma("busy_timeout = 10000");
-			} else if (sqlite && typeof sqlite.exec === "function") {
-				sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;");
-			}
-		} catch (error) {
-			console.error(`[antigravity-mem0] SQLite PRAGMA setup skipped: ${error?.message ?? error}`);
-		}
-	}
-
-	return instance;
+	const { createOssMemoryEngine } = await import("./backends/oss-backend.mjs");
+	return createOssMemoryEngine(config, { readOnly });
 }
 
 export const scopeFilter = (config) => ({ user_id: config.userId });
@@ -353,7 +418,7 @@ export function writeJsonAtomic(filePath, data) {
 	const dir = path.dirname(filePath);
 	ensureDir(dir, 0o700);
 	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-	writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+	writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
 	try {
 		chmodSync(tmp, 0o600);
 	} catch {
@@ -393,20 +458,78 @@ export function writeConvState(conversationId, state) {
 	if (Math.random() < 0.05) pruneOldStateFiles(stateDir);
 }
 
-function breakerPath() {
-	return path.join(getDataDir(), "breaker.json");
+function pausedFilePath(creating = false) {
+	const dir = creating ? getDataDir() : resolveDataDir();
+	return path.join(dir, "paused.json");
+}
+
+export function getPauseState() {
+	const raw = readJsonSafe(pausedFilePath(false), null);
+	if (!raw || typeof raw !== "object") {
+		return { paused: false, reason: "", updatedAt: null };
+	}
+	return {
+		paused: Boolean(raw.paused),
+		reason: typeof raw.reason === "string" ? raw.reason : "",
+		updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : null,
+	};
+}
+
+export function isPaused() {
+	return getPauseState().paused;
+}
+
+export function setPaused(paused, reason = "") {
+	const next = {
+		paused: Boolean(paused),
+		reason: paused ? String(reason || "").trim() : "",
+		updatedAt: Date.now(),
+	};
+	writeJsonAtomic(pausedFilePath(true), next);
+	return next;
+}
+
+function breakerPath(creating = false) {
+	const dir = creating ? getDataDir() : resolveDataDir();
+	return path.join(dir, "breaker.json");
+}
+
+export function getBreakerState() {
+	const state = readJsonSafe(breakerPath(false), null);
+	if (!state || typeof state !== "object") {
+		return {
+			open: false,
+			failures: 0,
+			openUntil: 0,
+			remainingMs: 0,
+			lastError: "",
+			updatedAt: null,
+		};
+	}
+	const openUntil = Number(state.openUntil) || 0;
+	const now = Date.now();
+	const open = now < openUntil;
+	return {
+		open,
+		failures: Number(state.failures) || 0,
+		openUntil,
+		remainingMs: open ? openUntil - now : 0,
+		lastError: typeof state.lastError === "string" ? state.lastError : "",
+		updatedAt: typeof state.updatedAt === "number" ? state.updatedAt : null,
+	};
 }
 
 export function isBreakerOpen() {
-	const state = readJsonSafe(breakerPath(), { failures: 0, openUntil: 0 });
+	const state = readJsonSafe(breakerPath(false), { failures: 0, openUntil: 0 });
 	return Date.now() < (state.openUntil || 0);
 }
 
 export function recordFailure(error) {
-	const prev = readJsonSafe(breakerPath(), { failures: 0, openUntil: 0 });
+	const p = breakerPath(true);
+	const prev = readJsonSafe(p, { failures: 0, openUntil: 0 });
 	const failures = (prev.failures || 0) + 1;
 	const openUntil = failures >= BREAKER_FAILURE_THRESHOLD ? Date.now() + BREAKER_COOLDOWN_MS : 0;
-	writeJsonAtomic(breakerPath(), {
+	writeJsonAtomic(p, {
 		failures,
 		openUntil,
 		lastError: String(error?.message ?? error ?? "unknown"),
@@ -420,10 +543,10 @@ export function recordFailure(error) {
 }
 
 export function recordSuccess() {
-	const p = breakerPath();
+	const p = breakerPath(false);
 	const prev = readJsonSafe(p, null);
 	if (prev && (prev.failures > 0 || prev.openUntil > 0)) {
-		writeJsonAtomic(p, { failures: 0, openUntil: 0, updatedAt: Date.now() });
+		writeJsonAtomic(breakerPath(true), { failures: 0, openUntil: 0, updatedAt: Date.now() });
 	}
 }
 

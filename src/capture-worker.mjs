@@ -10,11 +10,11 @@ import {
 } from "node:fs";
 import path from "node:path";
 import {
-	createMemoryEngine,
 	ensureDir,
 	entityOptions,
 	getDataDir,
 	isBreakerOpen,
+	isPaused,
 	loadConfig,
 	recordFailure,
 	recordSuccess,
@@ -98,7 +98,7 @@ async function main() {
 	if (!job || !Array.isArray(job.turns) || job.turns.length === 0) return;
 
 	const config = loadConfig();
-	if (!config.captureEnabled || isBreakerOpen()) return;
+	if (!config.captureEnabled || isPaused() || isBreakerOpen()) return;
 
 	const locksDir = ensureDir(path.join(dataDir, "locks"), 0o700);
 	const lockFile = path.join(locksDir, `${safeId(job.conversationId)}.lock`);
@@ -107,12 +107,13 @@ async function main() {
 		return;
 	}
 
-	let store = null;
+	let backend = null;
 	try {
-		store = await createMemoryEngine(config, { readOnly: false });
-		if (!store) return;
+		const { createBackend } = await import("./backends/index.mjs");
+		backend = await createBackend(config, { readOnly: false });
+		if (!backend) return;
 
-		await store.add(job.turns, {
+		await backend.add(job.turns, {
 			...entityOptions(config),
 			metadata: writeMetadata(config),
 		});
@@ -122,7 +123,7 @@ async function main() {
 		console.error(`[antigravity-mem0] capture worker failed: ${error?.message ?? error}`);
 	} finally {
 		try {
-			store?.db?.db?.close?.();
+			await backend?.close?.();
 		} catch {
 			// ignore
 		}

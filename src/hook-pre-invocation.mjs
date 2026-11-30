@@ -1,7 +1,7 @@
 import {
-	createMemoryEngine,
 	extractUserText,
 	isBreakerOpen,
+	isPaused,
 	loadConfig,
 	parseTranscript,
 	readConvState,
@@ -36,7 +36,7 @@ function outputJson(obj) {
 
 async function main() {
 	const config = loadConfig();
-	if (!config.recallEnabled || isBreakerOpen()) {
+	if (!config.recallEnabled || isPaused() || isBreakerOpen()) {
 		outputJson({});
 		return;
 	}
@@ -80,16 +80,21 @@ async function main() {
 	try {
 		const found = await withTimeout(
 			(async () => {
-				const store = await createMemoryEngine(config, { readOnly: true });
-				if (!store) {
+				const { createBackend } = await import("./backends/index.mjs");
+				const backend = await createBackend(config, { readOnly: true });
+				if (!backend) {
 					backendUnavailable = true;
 					return null;
 				}
-				return store.search(query, {
-					topK: config.recallTopK,
-					threshold: config.recallThreshold,
-					filters: scopeFilter(config),
-				});
+				try {
+					return await backend.search(query, {
+						topK: config.recallTopK,
+						threshold: config.recallThreshold,
+						filters: scopeFilter(config),
+					});
+				} finally {
+					await backend.close?.();
+				}
 			})(),
 			config.recallTimeoutMs,
 		);
