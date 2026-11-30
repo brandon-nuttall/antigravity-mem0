@@ -1,0 +1,20 @@
+{
+  "name": "antigravity-mem0",
+  "version": "0.1.0",
+  "description": "Generic self-hosted / OSS Mem0 memory plugin for Antigravity (MCP tools + lifecycle recall/capture hooks) backed by Qdrant and OpenAI-compatible endpoints.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/unit.test.mjs",
+    "test:smoke": "node --no-deprecation test/smoke.test.mjs"
+  },
+  "dependencies": {
+    "mem0ai": "3.3.1",
+    "@qdrant/js-client-rest": "1.18.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  }
+}

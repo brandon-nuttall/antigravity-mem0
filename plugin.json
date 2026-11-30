@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-mem0",
+  "displayName": "Mem0 OSS Memory",
+  "description": "Shared cross-session long-term memory for Antigravity powered by self-hosted / OSS mem0 (Qdrant + OpenAI-compatible LLM and embedder endpoints).",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Search mem0 for my project architecture and standing preferences",
+    "Remember my preference for concise technical answers without boilerplate",
+    "Look up past environment details and conventions stored in shared memory"
+  ]
+}

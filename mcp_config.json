@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "antigravity-mem0": {
+      "command": "node",
+      "args": [
+        "--no-deprecation",
+        "./src/mcp-server.mjs"
+      ],
+      "env": {
+        "MEM0_TELEMETRY": "false"
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+node_modules/
+config.json
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+coverage/

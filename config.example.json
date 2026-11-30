@@ -1,0 +1,22 @@
+{
+  "userId": "",
+  "agentId": "",
+  "metadataSource": "antigravity",
+  "metadataChannel": "agy",
+  "qdrantUrl": "http://localhost:6333",
+  "qdrantCollection": "antigravity_memory",
+  "qdrantDimensions": 1536,
+  "llmBaseUrl": "https://api.openai.com/v1",
+  "embedModel": "text-embedding-3-small",
+  "extractModel": "gpt-4o-mini",
+  "fallbackSecretsFile": "",
+  "recallEnabled": true,
+  "recallTopK": 5,
+  "recallThreshold": 0.2,
+  "recallTimeoutMs": 2500,
+  "recallMaxChars": 4000,
+  "captureEnabled": true,
+  "captureMaxChars": 450,
+  "captureMinChars": 24,
+  "telemetry": false
+}

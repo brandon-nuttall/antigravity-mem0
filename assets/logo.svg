@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="Mem0 OSS Memory">
+  <circle cx="46" cy="64" r="28" stroke="#38BDF8" stroke-width="9" stroke-linecap="round" />
+  <circle cx="82" cy="64" r="28" stroke="#818CF8" stroke-width="9" stroke-linecap="round" />
+  <path d="M64 42.4a28 28 0 0 1 0 43.2" stroke="#14B8A6" stroke-width="9" stroke-linecap="round" />
+  <path d="M64 42.4a28 28 0 0 0 0 43.2" stroke="#6366F1" stroke-width="9" stroke-linecap="round" />
+</svg>
