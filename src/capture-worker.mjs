@@ -4,11 +4,13 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	statSync,
 	unlinkSync,
 	writeSync,
 } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	ensureDir,
 	entityOptions,
@@ -25,7 +27,17 @@ import {
 redirectConsoleToStderr();
 
 const STALE_QUEUE_MS = 60 * 60_000;
-const STALE_LOCK_MS = 120_000;
+const STALE_LOCK_MS = 300_000;
+
+export function isProcessAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+}
 
 function safeId(id) {
 	const cleaned = String(id ?? "").replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -49,7 +61,10 @@ function sweepStaleQueueFiles(queueDir) {
 	}
 }
 
-function acquireLock(lockFile) {
+export function acquireLock(
+	lockFile,
+	{ staleLockMs = STALE_LOCK_MS, isAlive = isProcessAlive } = {},
+) {
 	const tryCreate = () => {
 		const fd = openSync(lockFile, "wx", 0o600);
 		try {
@@ -65,8 +80,25 @@ function acquireLock(lockFile) {
 	} catch (error) {
 		if (error?.code !== "EEXIST") return false;
 		try {
+			let lockPid = null;
+			try {
+				const raw = readFileSync(lockFile, "utf8");
+				const parsed = JSON.parse(raw);
+				if (Number.isInteger(parsed?.pid) && parsed.pid > 0) {
+					lockPid = parsed.pid;
+				}
+			} catch {
+				// Corrupt or partially written lockfile; fall back to mtime check below.
+			}
+
+			if (lockPid !== null) {
+				if (isAlive(lockPid)) return false;
+				unlinkSync(lockFile);
+				return tryCreate();
+			}
+
 			const st = statSync(lockFile);
-			if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+			if (Date.now() - st.mtimeMs > staleLockMs) {
 				unlinkSync(lockFile);
 				return tryCreate();
 			}
@@ -74,6 +106,23 @@ function acquireLock(lockFile) {
 			// lock vanished or raced
 		}
 		return false;
+	}
+}
+
+export function releaseLock(lockFile, ownerPid = process.pid) {
+	try {
+		if (!existsSync(lockFile)) return;
+		try {
+			const parsed = JSON.parse(readFileSync(lockFile, "utf8"));
+			if (Number.isInteger(parsed?.pid) && parsed.pid > 0 && parsed.pid !== ownerPid) {
+				return;
+			}
+		} catch {
+			// Unparseable lockfile owned by no valid PID can be cleaned up on exit.
+		}
+		unlinkSync(lockFile);
+	} catch {
+		// ignore
 	}
 }
 
@@ -127,12 +176,19 @@ async function main() {
 		} catch {
 			// ignore
 		}
-		try {
-			unlinkSync(lockFile);
-		} catch {
-			// ignore
-		}
+		releaseLock(lockFile, process.pid);
 	}
 }
 
-await main();
+function isMainModule() {
+	if (!process.argv[1]) return false;
+	try {
+		return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+	} catch {
+		return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+	}
+}
+
+if (isMainModule()) {
+	await main();
+}

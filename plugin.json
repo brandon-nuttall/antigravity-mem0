@@ -2,7 +2,7 @@
   "name": "antigravity-mem0",
   "displayName": "Mem0 OSS Memory",
   "description": "Shared cross-session long-term memory for Antigravity powered by self-hosted / OSS Mem0 (direct Qdrant + OpenAI-compatible or Mem0 HTTP REST server).",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Brandon Nuttall",

@@ -138,6 +138,8 @@ Key CLI flags: `--scope global|workspace`, `--dir <path>`, `--mode oss|server`, 
 - `mem0_remember` — Store one concise, self-contained durable fact (`text`)
 - `mem0_delete` — Delete a single memory by verified `id`
 - `mem0_status` — Inspect redacted config, pause/breaker state, and live backend health
+- `mem0_pause` — Pause automatic `PreInvocation` recall and `Stop` capture hooks (`optional reason`)
+- `mem0_resume` — Resume automatic `PreInvocation` recall and `Stop` capture hooks
 
 ### Slash Skills
 
@@ -154,6 +156,7 @@ Key CLI flags: `--scope global|workspace`, `--dir <path>`, `--mode oss|server`, 
 - **Node ABI mismatch (`nvm` / `fnm` vs system `node`)**: In `oss` mode, `mem0ai/oss` loads `better-sqlite3`. If your shell uses `nvm` while Antigravity GUI spawns `/usr/bin/node`, `install` detects the mismatch and lets you either install deps with the system `node` or pin `--node-bin` inside the installed copy's `hooks.json` & `mcp_config.json`. Alternatively, `server` mode has zero native addons.
 - **Auth rejected (`401` / `403`)**: Run `antigravity-mem0 doctor` to inspect whether `serverApiKey` / `qdrantApiKey` is missing or rejected and update it via `antigravity-mem0 configure`.
 - **Circuit breaker open**: After 3 consecutive hook errors, automatic hooks pause for 10 minutes (`$PLUGIN_DATA/breaker.json`) so agent turns stay fast; explicit MCP tools (`mem0_search`, `mem0_status`) remain available.
+- **Slow `mem0_remember` / extraction with reasoning models**: In `oss` mode, `mem0ai/oss` runs multiple sequential LLM calls per `add()`. Background `Stop` capture runs detached without blocking turns, but using a thinking/reasoning model as `extractModel` can make interactive `mem0_remember` calls take 30–70s. Prefer a fast non-thinking model for `extractModel` when snappy interactive writes matter.
 - **No bulk wipes**: Neither hooks, MCP tools, nor `uninstall` ever reset collections or wipe all memories.
 
 ## Development & Testing

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { buildQdrantClientOptions } from "../src/backends/oss-backend.mjs";
+import { acquireLock, isProcessAlive, releaseLock } from "../src/capture-worker.mjs";
 import {
 	extractUserText,
 	getBreakerState,
@@ -417,5 +419,49 @@ describe("antigravity-mem0 unit tests", () => {
 		assert.equal(stopRes.code, 0);
 		assert.deepEqual(JSON.parse(stopRes.stdout.trim()), { decision: "allow" });
 		assert.equal(existsSync(path.join(tempDir, "queue")), false);
+	});
+
+	it("acquireLock respects live PIDs even past staleLockMs and recovers dead PIDs or stale corrupt locks", () => {
+		const lockFile = path.join(tempDir, "conv.lock");
+
+		// 1. Live PID lock older than staleLockMs must NOT be stolen
+		writeFileSync(lockFile, JSON.stringify({ pid: 424242, createdAt: Date.now() - 600_000 }));
+		const pastDate = new Date(Date.now() - 600_000);
+		utimesSync(lockFile, pastDate, pastDate);
+		assert.equal(acquireLock(lockFile, { staleLockMs: 1000, isAlive: () => true }), false);
+		assert.equal(JSON.parse(readFileSync(lockFile, "utf8")).pid, 424242);
+
+		// 2. Dead PID lock is reclaimed immediately and owned by current process
+		assert.equal(acquireLock(lockFile, { staleLockMs: 600_000, isAlive: () => false }), true);
+		assert.equal(JSON.parse(readFileSync(lockFile, "utf8")).pid, process.pid);
+
+		// 3. releaseLock never removes a lock owned by another PID
+		releaseLock(lockFile, process.pid + 1);
+		assert.equal(existsSync(lockFile), true);
+		releaseLock(lockFile, process.pid);
+		assert.equal(existsSync(lockFile), false);
+
+		// 4. Corrupt lockfile is kept while fresh, reclaimed once stale
+		writeFileSync(lockFile, "{corrupt");
+		assert.equal(acquireLock(lockFile, { staleLockMs: 60_000 }), false);
+		utimesSync(lockFile, pastDate, pastDate);
+		assert.equal(acquireLock(lockFile, { staleLockMs: 1000 }), true);
+		releaseLock(lockFile, process.pid);
+		assert.equal(existsSync(lockFile), false);
+
+		assert.equal(isProcessAlive(process.pid), true);
+		assert.equal(isProcessAlive(-1), false);
+	});
+
+	it("buildQdrantClientOptions disables version compatibility warnings and passes apiKey conditionally", () => {
+		assert.deepEqual(buildQdrantClientOptions({ qdrantUrl: "http://localhost:6333" }, ""), {
+			url: "http://localhost:6333",
+			checkCompatibility: false,
+		});
+		assert.deepEqual(buildQdrantClientOptions({ qdrantUrl: "http://localhost:6333" }, "q-secret"), {
+			url: "http://localhost:6333",
+			apiKey: "q-secret",
+			checkCompatibility: false,
+		});
 	});
 });

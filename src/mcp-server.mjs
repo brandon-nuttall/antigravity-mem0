@@ -11,6 +11,7 @@ import {
 	redirectConsoleToStderr,
 	resolveSecretsWithSources,
 	scopeFilter,
+	setPaused,
 	writeMetadata,
 } from "./mem0-core.mjs";
 
@@ -229,6 +230,61 @@ server.registerTool(
 		} catch (error) {
 			return jsonResponse(
 				{ error: `mem0_status failed: ${error?.message ?? String(error)}` },
+				true,
+			);
+		}
+	},
+);
+
+server.registerTool(
+	"mem0_pause",
+	{
+		description:
+			"Pause automatic PreInvocation recall and Stop background capture hooks on this machine while keeping existing memories intact and searchable.",
+		inputSchema: {
+			reason: z
+				.string()
+				.optional()
+				.describe("Optional reason recorded in pause state."),
+		},
+		annotations: {
+			readOnlyHint: false,
+			destructiveHint: false,
+			idempotentHint: true,
+		},
+	},
+	async ({ reason }) => {
+		try {
+			const state = setPaused(true, reason ?? "");
+			return jsonResponse(state);
+		} catch (error) {
+			return jsonResponse(
+				{ error: `mem0_pause failed: ${error?.message ?? String(error)}` },
+				true,
+			);
+		}
+	},
+);
+
+server.registerTool(
+	"mem0_resume",
+	{
+		description:
+			"Resume automatic PreInvocation recall and Stop background capture hooks on this machine.",
+		inputSchema: {},
+		annotations: {
+			readOnlyHint: false,
+			destructiveHint: false,
+			idempotentHint: true,
+		},
+	},
+	async () => {
+		try {
+			const state = setPaused(false, "");
+			return jsonResponse(state);
+		} catch (error) {
+			return jsonResponse(
+				{ error: `mem0_resume failed: ${error?.message ?? String(error)}` },
 				true,
 			);
 		}

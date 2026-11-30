@@ -1,6 +1,6 @@
 {
   "name": "antigravity-mem0",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Self-hosted / OSS Mem0 long-term memory plugin and interactive installer for Google Antigravity (Qdrant + OpenAI-compatible or self-hosted Mem0 HTTP server).",
   "type": "module",
   "license": "MIT",

@@ -308,6 +308,14 @@ export async function checkOssHealth(config, resolvedSecrets = null) {
 	};
 }
 
+export function buildQdrantClientOptions(config, qdrantApiKey = "") {
+	return {
+		url: config.qdrantUrl,
+		...(qdrantApiKey ? { apiKey: qdrantApiKey } : {}),
+		checkCompatibility: false,
+	};
+}
+
 export async function createOssMemoryEngine(config, { readOnly = false } = {}) {
 	process.env.MEM0_TELEMETRY = config.telemetry ? "true" : "false";
 
@@ -330,7 +338,11 @@ export async function createOssMemoryEngine(config, { readOnly = false } = {}) {
 		ensureDir(path.dirname(historyDbPath), 0o700);
 	}
 
-	const { Memory } = await import("mem0ai/oss");
+	const [{ Memory }, { QdrantClient }] = await Promise.all([
+		import("mem0ai/oss"),
+		import("@qdrant/js-client-rest"),
+	]);
+	const qdrantClient = new QdrantClient(buildQdrantClientOptions(config, qdrantApiKey));
 	const instance = new Memory({
 		version: "v1.1",
 		embedder: {
@@ -356,6 +368,7 @@ export async function createOssMemoryEngine(config, { readOnly = false } = {}) {
 				collectionName: config.qdrantCollection,
 				url: config.qdrantUrl,
 				...(qdrantApiKey ? { apiKey: qdrantApiKey } : {}),
+				client: qdrantClient,
 				embeddingModelDims: config.qdrantDimensions,
 				onDisk: true,
 			},

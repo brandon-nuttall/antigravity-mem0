@@ -378,10 +378,34 @@ describe("server backend, Qdrant dim guard, MCP stdio, and hooks", () => {
 		const listed = await client.listTools();
 		assert.deepEqual(listed.tools.map((t) => t.name).sort(), [
 			"mem0_delete",
+			"mem0_pause",
 			"mem0_remember",
+			"mem0_resume",
 			"mem0_search",
 			"mem0_status",
 		]);
+
+		const pauseRes = await client.callTool({
+			name: "mem0_pause",
+			arguments: { reason: "maintenance" },
+		});
+		assert.ok(!pauseRes.isError);
+		const pauseObj = JSON.parse(pauseRes.content[0].text);
+		assert.equal(pauseObj.paused, true);
+		assert.equal(pauseObj.reason, "maintenance");
+
+		const pausedStatus = await client.callTool({
+			name: "mem0_status",
+			arguments: {},
+		});
+		assert.equal(JSON.parse(pausedStatus.content[0].text).paused.paused, true);
+
+		const resumeRes = await client.callTool({
+			name: "mem0_resume",
+			arguments: {},
+		});
+		assert.ok(!resumeRes.isError);
+		assert.equal(JSON.parse(resumeRes.content[0].text).paused, false);
 
 		const rem = await client.callTool({
 			name: "mem0_remember",
