@@ -1,0 +1,19 @@
+name: "antigravity-mem0 CodeQL configuration"
+
+disable-default-queries: true
+
+queries:
+  - uses: security-extended
+
+paths-ignore:
+  # Test harnesses and local 127.0.0.1 mock servers are excluded; production runtime,
+  # CLI, and release audit scripts under src/, bin/, and scripts/ remain fully scanned.
+  - test/**
+
+query-filters:
+  # Expected client behavior: antigravity-mem0 is a local Antigravity plugin and CLI
+  # that reads user-configured endpoints ($PLUGIN_DATA/config.json) and credentials
+  # (0600 $PLUGIN_DATA/secrets.json) to send authenticated requests to Qdrant or a
+  # self-hosted Mem0 HTTP server. See SECURITY.md for compensating controls and review policy.
+  - exclude:
+      id: js/file-access-to-http
