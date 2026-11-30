@@ -2,41 +2,49 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
-	createMemoryEngine,
 	entityOptions,
+	getBreakerState,
+	getPackageVersion,
+	getPauseState,
 	loadConfig,
+	redactConfig,
 	redirectConsoleToStderr,
+	resolveSecretsWithSources,
 	scopeFilter,
 	writeMetadata,
 } from "./mem0-core.mjs";
 
 redirectConsoleToStderr();
 
+const VERSION = getPackageVersion();
 const config = loadConfig();
-let cachedEngine = null;
-let engineInitPromise = null;
+let cachedBackend = null;
+let backendInitPromise = null;
 let permanentlyDisabled = false;
 
-async function getEngine() {
-	if (cachedEngine) return cachedEngine;
+async function getBackend() {
+	if (cachedBackend) return cachedBackend;
 	if (permanentlyDisabled) return null;
-	if (!engineInitPromise) {
-		engineInitPromise = createMemoryEngine(config, { readOnly: false })
+	if (!backendInitPromise) {
+		backendInitPromise = (async () => {
+			const { createBackend } = await import("./backends/index.mjs");
+			return createBackend(config, { readOnly: false });
+		})()
 			.then((instance) => {
 				if (!instance) {
 					permanentlyDisabled = true;
 					return null;
 				}
-				cachedEngine = instance;
-				return cachedEngine;
+				cachedBackend = instance;
+				return cachedBackend;
 			})
 			.catch((error) => {
-				engineInitPromise = null;
-				console.error(`[antigravity-mem0] MCP engine initialization failed: ${error?.message ?? error}`);
+				backendInitPromise = null;
+				console.error(`[antigravity-mem0] MCP backend initialization failed: ${error?.message ?? error}`);
 				throw error;
 			});
 	}
-	return engineInitPromise;
+	return backendInitPromise;
 }
 
 function jsonResponse(payload, isError = false) {
@@ -48,7 +56,7 @@ function jsonResponse(payload, isError = false) {
 
 const server = new McpServer({
 	name: "antigravity-mem0",
-	version: "0.1.0",
+	version: VERSION,
 });
 
 server.registerTool(
@@ -80,7 +88,7 @@ server.registerTool(
 	},
 	async ({ query, topK, threshold }) => {
 		try {
-			const store = await getEngine();
+			const store = await getBackend();
 			if (!store) {
 				return jsonResponse({ error: "memory backend unavailable" }, true);
 			}
@@ -129,7 +137,7 @@ server.registerTool(
 			return jsonResponse({ error: "text must not be empty" }, true);
 		}
 		try {
-			const store = await getEngine();
+			const store = await getBackend();
 			if (!store) {
 				return jsonResponse({ error: "memory backend unavailable" }, true);
 			}
@@ -167,7 +175,7 @@ server.registerTool(
 			return jsonResponse({ error: "id must be a non-empty string" }, true);
 		}
 		try {
-			const store = await getEngine();
+			const store = await getBackend();
 			if (!store) {
 				return jsonResponse({ error: "memory backend unavailable" }, true);
 			}
@@ -184,6 +192,60 @@ server.registerTool(
 		}
 	},
 );
+
+server.registerTool(
+	"mem0_status",
+	{
+		description:
+			"Check active antigravity-mem0 configuration (redacted), automatic hook pause/circuit-breaker status, and live backend health.",
+		inputSchema: {},
+		annotations: {
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+		},
+	},
+	async () => {
+		try {
+			const liveConfig = loadConfig();
+			const resolved = resolveSecretsWithSources(liveConfig);
+			const paused = getPauseState();
+			const breaker = getBreakerState();
+			const { checkBackendHealth } = await import("./backends/index.mjs");
+			const backendHealth = await checkBackendHealth(liveConfig, resolved.secrets);
+
+			return jsonResponse({
+				mode: liveConfig.mode,
+				version: VERSION,
+				userId: liveConfig.userId,
+				agentId: liveConfig.agentId,
+				paused,
+				breaker,
+				recallEnabled: liveConfig.recallEnabled,
+				captureEnabled: liveConfig.captureEnabled,
+				config: redactConfig(liveConfig, resolved),
+				backendHealth,
+			});
+		} catch (error) {
+			return jsonResponse(
+				{ error: `mem0_status failed: ${error?.message ?? String(error)}` },
+				true,
+			);
+		}
+	},
+);
+
+async function shutdown() {
+	try {
+		await cachedBackend?.close?.();
+	} catch {
+		// ignore close errors during process exit
+	}
+	process.exit(0);
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
